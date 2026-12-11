@@ -1,0 +1,99 @@
+name: Latest secboot
+
+# Preparation of snapd with latest secboot. Resolves that module once, commits
+# go.mod and go.sum on a short-lived branch, and starts latest-secboot-ci.yaml
+# on that commit. The package, snap, unit, and spread workflows then check out
+# that commit unchanged. Runs daily at 06:00 UTC, and when started by hand.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
+
+# contents: write pushes the temporary branch. actions: write starts the test
+# workflow. pull-requests: read is granted so the test workflow can pass it
+# through to spread-tests.yaml.
+permissions:
+  contents: write
+  packages: read
+  pull-requests: read
+  actions: write
+
+jobs:
+  publish-snapd-latest-secboot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete leftover temporary branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          active="$(gh run list --workflow latest-secboot-ci.yaml --limit 100 --json headBranch,status \
+            --jq '.[] | select(.status != "completed") | .headBranch')" || true
+          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci/latest-secboot/" --jq '.[].ref' 2>/dev/null || true)"
+          for ref in $refs; do
+            branch="${ref#refs/heads/}"
+            if printf '%s\n' "$active" | grep -Fxq "$branch"; then
+              echo "keeping ${branch}; a test run is still using it"
+              continue
+            fi
+            echo "deleting ${branch}"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}"
+          done
+
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Commit snapd with latest secboot
+        id: commit
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^[[:space:]]*-[[:space:]]*go\/\([^[:space:]]*\).*/\1/p' build-aux/snap/snapcraft.yaml)
+          channel=${channel%%$'\n'*}
+          if [ -z "$channel" ]; then
+            echo "cannot find snapd build Go channel"
+            exit 1
+          fi
+          sudo snap install --classic --channel "$channel" go
+          secboot_version="$(/snap/bin/go list -m -f '{{.Version}}' github.com/snapcore/secboot@latest)"
+          echo "secboot=${secboot_version}" >> "$GITHUB_OUTPUT"
+          echo "latest secboot is ${secboot_version}"
+          /snap/bin/go get "github.com/snapcore/secboot@${secboot_version}"
+          /snap/bin/go mod tidy
+
+          git add go.mod go.sum
+          if git diff --cached --quiet -- go.mod go.sum; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "branch=" >> "$GITHUB_OUTPUT"
+            echo "snapd already resolves secboot ${secboot_version}"
+          else
+            branch="ci/latest-secboot/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -m "Use snapd with latest secboot"
+            git push origin "HEAD:${branch}"
+            echo "ref=${branch}" >> "$GITHUB_OUTPUT"
+            echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start the test workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.commit.outputs.ref }}
+          CLEANUP_BRANCH: ${{ steps.commit.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh workflow run latest-secboot-ci.yaml --ref "$REF" -f "cleanup-branch=${CLEANUP_BRANCH}"
+          {
+            echo "## Snapd with latest secboot"
+            echo
+            echo "Resolved secboot \`${{ steps.commit.outputs.secboot }}\`."
+            if [ -n "$CLEANUP_BRANCH" ]; then
+              echo "Pushed \`${CLEANUP_BRANCH}\` and started the test workflow on that commit."
+            else
+              echo "The tree already had that secboot version. Started the test workflow on \`${REF}\`."
+            fi
+            echo
+            echo "The build and test report is on the Latest secboot CI run."
+          } >> "$GITHUB_STEP_SUMMARY"

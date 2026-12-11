@@ -1,0 +1,290 @@
+name: Latest secboot CI
+
+# Started by latest-secboot.yaml on the commit that contains snapd's go.mod
+# and go.sum for one secboot version. Calls the existing build and test
+# workflows with no extra inputs; they check out this run's commit.
+on:
+  workflow_dispatch:
+    inputs:
+      cleanup-branch:
+        description: Temporary branch to delete after the run
+        required: false
+        default: ""
+        type: string
+
+# Granted at workflow level so the reusable spread-tests.yaml job can be
+# called from a private repo. actions: write lets the cleanup job delete the
+# temporary branch. The spread job narrows actions back to read.
+permissions:
+  contents: write
+  packages: read
+  pull-requests: read
+  actions: write
+
+jobs:
+  go-channels:
+    runs-on: ubuntu-latest
+    outputs:
+      go-channels: ${{ steps.resolve-go-channels.outputs.go-channels }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Resolve Go snap channels
+        id: resolve-go-channels
+        uses: ./.github/actions/resolve-go-channels
+        with:
+          include-snapd-build-go-channel: true
+          include-snapd-build-fips-go-channel: true
+          include-latest-go-channel: false
+
+      - name: Check go channels
+        run: |
+          echo "Resolved Go channels: ${{ steps.resolve-go-channels.outputs.go-channels }}"
+          if [ $(jq 'length' <<<'${{ steps.resolve-go-channels.outputs.go-channels }}') -eq 0 ]; then
+            echo "Error: No Go channels resolved" >&2
+            exit 1
+          fi
+
+  snap-toolchains:
+    runs-on: ubuntu-latest
+    outputs:
+      toolchains: ${{ steps.resolve.outputs.toolchains }}
+    steps:
+      - name: Resolve snap build toolchains
+        id: resolve
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$BASE_REF" == fips || "$REF" == refs/heads/fips ]]; then
+            echo 'toolchains=["FIPS"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'toolchains=["default","FIPS"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  cache-build-deps:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - name: Download Debian dependencies
+      run: |
+          sudo apt clean
+          sudo apt update
+          ln -s packaging/ubuntu-16.04 debian
+          sudo apt build-dep -d -y ${{ github.workspace }}
+          sudo apt install -y texinfo autopoint
+
+    - name: Copy dependencies
+      run: |
+        sudo tar cvf cached-apt.tar /var/cache/apt
+
+    - name: upload Debian dependencies
+      uses: actions/upload-artifact@v7
+      with:
+        name: debian-dependencies
+        path: ./cached-apt.tar
+
+  package-builds:
+    uses: ./.github/workflows/package-builds.yaml
+    secrets: inherit
+
+  snap-builds:
+    needs: [snap-toolchains]
+    uses: ./.github/workflows/snap-builds.yaml
+    with:
+      runs-on: ${{ matrix.runs-on }}
+      toolchain: ${{ matrix.toolchain }}
+      variant: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runs-on:
+          - '["ubuntu-26.04"]'
+          - ${{ github.event.repository.private && '["self-hosted", "Linux", "resolute", "ARM64", "large"]' || '["ubuntu-26.04-arm"]' }}
+        toolchain: ${{ fromJSON(needs.snap-toolchains.outputs.toolchains) }}
+        variant:
+          - pristine
+          - test
+        exclude:
+          - runs-on: ${{ github.event.repository.private && '["self-hosted", "Linux", "resolute", "ARM64", "large"]' || '["ubuntu-26.04-arm"]' }}
+            toolchain: FIPS
+          - runs-on: ${{ github.event.repository.private && '["self-hosted", "Linux", "resolute", "ARM64", "large"]' || '["ubuntu-26.04-arm"]' }}
+            variant: pristine
+
+  # Inlined instead of static-checks.yaml. That workflow fetches
+  # github.base_ref, which is empty when this run is started manually.
+  static-checks:
+    needs:
+      - go-channels
+      - cache-build-deps
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gochannel: ${{ fromJson(needs.go-channels.outputs.go-channels) }}
+    env:
+      PATH: /snap/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:${{ github.workspace }}/bin
+      GOROOT: ""
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download and install Debian dependencies
+        uses: ./.github/actions/download-install-debian-deps
+        with:
+          snapd-src-dir: "${{ github.workspace }}"
+
+      - name: Install the go snap
+        run: sudo snap install --classic --channel=${{ matrix.gochannel }} go
+
+      - name: Get C vendoring
+        run: cd c-vendor && ./vendor.sh
+
+      - name: Install golangci-lint snap
+        run: sudo snap install --revision 639 --classic golangci-lint
+
+      - name: Run static checks
+        run: |
+          if [ "${{ matrix.gochannel }}" != "latest/stable" ]; then
+            export SKIP_GOFMT=1
+          fi
+          sudo apt-get install -y python3-yamlordereddictloader shellcheck
+          ./run-checks --static
+
+  unit-tests:
+    uses: ./.github/workflows/unit-tests.yaml
+    needs:
+      - go-channels
+      - static-checks
+    name: "unit-tests (Go ${{ matrix.gochannel }} ${{ matrix.variant.label }})"
+    with:
+      # On resolute, a kernel bug will periodically cause a lockup
+      # in systemd unit test package.
+      # Until a fix is released, use jammy runners
+      # https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2170572
+      runs-on: ubuntu-22.04
+      gochannel: ${{ matrix.gochannel }}
+      skip-coverage: false
+      go-build-tags: ${{ matrix.variant.go-build-tags }}
+      code: 'go'
+    strategy:
+      fail-fast: false
+      matrix:
+        gochannel: ${{ fromJson(needs.go-channels.outputs.go-channels) }}
+        variant:
+          - { go-build-tags: "", label: secboot }
+          - { go-build-tags: nosecboot, label: nosecboot }
+
+  spread-nested-encryption:
+    uses: ./.github/workflows/spread-tests.yaml
+    needs: [package-builds, snap-builds, static-checks, unit-tests]
+    name: "spread ${{ matrix.group }}"
+    secrets: inherit
+    with:
+      runs-on: '${{ matrix.runs-on }}'
+      group: ${{ matrix.group }}
+      backend: ${{ matrix.backend }}
+      systems: ${{ matrix.systems }}
+      tasks: ${{ matrix.tasks }}
+      rules: ${{ matrix.rules }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: '["self-hosted", "spread-enabled"]'
+            group: nested-ubuntu-26.04
+            backend: openstack-ext
+            systems: ubuntu-26.04-64
+            rules: nested
+            tasks: >-
+              tests/nested/core/core-fde-state
+              tests/nested/core/core20-factory-reset
+              tests/nested/core/core20-kernel-reseal
+              tests/nested/core/core20-gadget-reseal
+              tests/nested/manual/hybrid-tpm-fde-preinstall-check
+              tests/nested/manual/hybrid-fde-recovery-keys
+              tests/nested/manual/hybrid-fde-reprovision-retry
+              tests/nested/manual/hybrid-fde-all-key-databases
+              tests/nested/manual/fde-auth-support-on-hybrid
+              tests/nested/manual/hybrid-remodel
+              tests/nested/manual/hybrid-xkb-kcmdline
+              tests/nested/manual/muinstaller-real
+              tests/nested/manual/core20-fde-dbx
+              tests/nested/manual/core-broken-fde-state
+          - runs-on: '["self-hosted", "spread-enabled"]'
+            group: nested-ubuntu-24.04
+            backend: openstack-ext
+            systems: ubuntu-24.04-64
+            rules: nested
+            tasks: tests/nested/manual/muinstaller-oldbasenewkernel
+          - runs-on: '["self-hosted", "spread-enabled"]'
+            group: nested-ubuntu-24.04-arm64
+            backend: openstack-arm-ext
+            systems: ubuntu-24.04-arm-64
+            rules: nested
+            tasks: tests/nested/manual/optee-fde
+
+  report:
+    needs: [package-builds, snap-builds, static-checks, unit-tests, spread-nested-encryption]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Download spread results
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: spread-results-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: spread-results
+
+      - name: Write the run report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLEANUP_BRANCH: ${{ inputs.cleanup-branch }}
+          LATEST_SECBOOT_NOTIFY: ${{ vars.LATEST_SECBOOT_NOTIFY }}
+          MATTERMOST_LATEST_SECBOOT_WEBHOOK_URL: ${{ secrets.MATTERMOST_LATEST_SECBOOT_WEBHOOK_URL }}
+        run: |
+          python3 .github/scripts/latest-secboot-report.py
+
+      - name: Upload the run report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: snapd-latest-secboot-report
+          path: snapd-latest-secboot-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  delete-temp-branch:
+    needs: [package-builds, snap-builds, static-checks, unit-tests, spread-nested-encryption, report]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete temporary branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLEANUP_BRANCH: ${{ inputs.cleanup-branch }}
+        run: |
+          set -euo pipefail
+          # This run is still in progress, so keep every other ci/latest-secboot
+          # branch that a queued or running test workflow is using. Delete this
+          # run's branch, and any leftover whose earlier delete did not finish.
+          active="$(gh run list --workflow latest-secboot-ci.yaml --limit 100 --json headBranch,status \
+            --jq '.[] | select(.status != "completed") | .headBranch')" || true
+          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci/latest-secboot/" --jq '.[].ref' 2>/dev/null || true)"
+          for ref in $refs; do
+            branch="${ref#refs/heads/}"
+            if [ "$branch" != "$CLEANUP_BRANCH" ] && printf '%s\n' "$active" | grep -Fxq "$branch"; then
+              echo "keeping ${branch}; a test run is still using it"
+              continue
+            fi
+            echo "deleting ${branch}"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}"
+          done
